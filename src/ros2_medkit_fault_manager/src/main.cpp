@@ -21,15 +21,27 @@
 int main(int argc, char * argv[]) {
   rclcpp::init(argc, argv);
   std::shared_ptr<ros2_medkit_fault_manager::FaultManagerNode> node;
-  // A node that cannot start is a configuration error: log why and exit with code 1.
+  // Construction: an exception is a configuration error, unless a stop signal shut the context down.
   try {
     node = std::make_shared<ros2_medkit_fault_manager::FaultManagerNode>();
   } catch (const std::exception & e) {
-    RCLCPP_FATAL(rclcpp::get_logger("fault_manager"), "Fault manager did not start: %s", e.what());
-    rclcpp::shutdown();
-    return 1;
+    if (rclcpp::ok()) {
+      RCLCPP_FATAL(rclcpp::get_logger("fault_manager"), "Fault manager did not start: %s", e.what());
+      rclcpp::shutdown();
+      return 1;
+    }
+    return 0;
   }
-  rclcpp::spin(node);
+  // Spinning: an exception is a runtime error, unless a stop signal shut the context down.
+  try {
+    rclcpp::spin(node);
+  } catch (const std::exception & e) {
+    if (rclcpp::ok()) {
+      RCLCPP_FATAL(rclcpp::get_logger("fault_manager"), "Fault manager stopped on an error: %s", e.what());
+      rclcpp::shutdown();
+      return 1;
+    }
+  }
   rclcpp::shutdown();
   return 0;
 }
