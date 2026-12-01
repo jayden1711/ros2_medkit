@@ -318,6 +318,19 @@ class FaultManagerClient:
         self._wait_for_subscription_count(lambda n: n > 0,
                                           'the fault manager never subscribed to ')
 
+    def wait_for_no_fault_manager(self):
+        """
+        Block until no node /fault_manager is left in the ROS graph.
+
+        The services of a stopped fault manager stay matched until its node leaves the graph, so a
+        call made earlier can reach the dead process and get no answer.
+        """
+        deadline = time.monotonic() + STARTUP_TIMEOUT_SEC
+        while (FM_NODE, '/') in self.node.get_node_names_and_namespaces():
+            if time.monotonic() > deadline:
+                raise AssertionError(f'a stopped /{FM_NODE} stayed in the ROS graph')
+            rclpy.spin_once(self.node, timeout_sec=0.1)
+
     def wait_for_no_payload_subscriber(self):
         """
         Block until the subscription of an earlier fault manager is gone.
@@ -541,6 +554,8 @@ class RetentionCase(unittest.TestCase):
         rclpy.shutdown()
 
     def setUp(self):
+        # A fault manager a failed case killed leaves the graph only when its lease runs out.
+        self.client.wait_for_no_fault_manager()
         self.new_scratch()
 
     def new_scratch(self):
@@ -566,6 +581,7 @@ class RetentionCase(unittest.TestCase):
         params = base_params(self.db, self.storage, **overrides)
         params.update(self.storage_params())
         self.client.reset_clients()
+        self.client.wait_for_no_fault_manager()
         self.client.wait_for_no_payload_subscriber()
         with running_fault_manager(params, params_file=params_file, env_extra=env_extra) as fm:
             self.client.wait_for_services()
