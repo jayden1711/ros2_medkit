@@ -40,7 +40,7 @@ from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
 from ros2_medkit_msgs.srv import (
-    ClearFault, GetFault, GetRosbag, ListFaults, ListRosbags, ReportFault,
+    ClearFault, DeleteRosbag, GetFault, GetRosbag, ListFaults, ListRosbags, ReportFault,
 )
 from std_msgs.msg import UInt8MultiArray
 
@@ -305,6 +305,16 @@ class FaultManagerClient:
         request.entity_fqn = entity
         request.all_recordings = all_recordings
         return self._call(ListRosbags, 'list_rosbags', request)
+
+    def delete_rosbag(self, recording_id, scope_fault_codes):
+        """Call DeleteRosbag; wait for the service first, since wait_for_services() does not."""
+        if not self._client(DeleteRosbag, 'delete_rosbag').wait_for_service(
+                timeout_sec=SERVICE_TIMEOUT_SEC):
+            raise AssertionError('service delete_rosbag never appeared')
+        request = DeleteRosbag.Request()
+        request.recording_id = recording_id
+        request.scope_fault_codes = list(scope_fault_codes)
+        return self._call(DeleteRosbag, 'delete_rosbag', request)
 
     def _wait_for_subscription_count(self, reached, what):
         deadline = time.monotonic() + STARTUP_TIMEOUT_SEC
