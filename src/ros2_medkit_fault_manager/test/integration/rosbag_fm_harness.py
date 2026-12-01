@@ -33,6 +33,8 @@ import time
 import unittest
 
 from ament_index_python.packages import get_package_prefix
+from rcl_interfaces.msg import ParameterType
+from rcl_interfaces.srv import GetParameters
 import rclpy
 from rclpy.duration import Duration
 from rclpy.node import Node
@@ -51,6 +53,9 @@ SEVERITY_ERROR = 2
 SEVERITY_CRITICAL = 3
 SOURCE_ID = '/pin_node'
 FM_NODE = 'fault_manager'
+QOS_MATCH_PARAM = 'snapshots.rosbag.qos_match'
+OWN_CODE = 'ROSBAG_RETENTION_CONFIG_INVALID'
+ALL_STATUSES = ('PREFAILED', 'PREPASSED', 'CONFIRMED', 'HEALED', 'CLEARED')
 # prctl option: the kernel sends the child this signal when the test process dies.
 PR_SET_PDEATHSIG = 1
 
@@ -309,14 +314,46 @@ class FaultManagerClient:
         self._wait_for_subscription_count(lambda n: n == 0, 'a subscriber stayed on ')
 
     def publish_bytes(self, count, size):
-        """Publish `count` messages of `size` random bytes and wait for every reader to ack."""
+        """
+        Publish `count` messages of `size` random bytes; return once the fault manager took each.
+
+        Each message is acknowledged, then followed by a service round trip to the fault manager.
+        Its single-threaded executor serves ready subscriptions before ready services of one wait
+        result and takes one message per subscription: rclcpp 28.1.22, src/rclcpp/executor.cpp,
+        Executor::get_next_ready_executable and Executor::execute_subscription. An acknowledged
+        message is ready before the request arrives, so its callback runs first. Without the round
+        trip a report can be served while two or more payload messages still wait.
+
+        Holds while this client is the only publisher on the topic and the capture's reader is
+        reliable. With snapshots.rosbag.qos_match false the capture subscribes best effort, the
+        acknowledgement does not cover it, and the helper refuses.
+        """
+        if not self.sync_with_fault_manager():
+            raise AssertionError('publish_bytes() needs snapshots.rosbag.qos_match true: the '
+                                 'acknowledgement does not cover a best-effort capture reader')
+        wait = getattr(self.publisher, 'wait_for_all_acked', None)
         for _ in range(count):
             msg = UInt8MultiArray()
             msg.data = list(os.urandom(size))
             self.publisher.publish(msg)
-        wait = getattr(self.publisher, 'wait_for_all_acked', None)
-        if wait is not None and not wait(Duration(seconds=SERVICE_TIMEOUT_SEC)):
-            raise AssertionError('the payload was not acknowledged by every reader')
+            if wait is not None and not wait(Duration(seconds=SERVICE_TIMEOUT_SEC)):
+                raise AssertionError('the payload was not acknowledged by every reader')
+            self.sync_with_fault_manager()
+
+    def sync_with_fault_manager(self):
+        """
+        Return after one service round trip through the fault manager's executor.
+
+        The round trip reads snapshots.rosbag.qos_match. False only when the parameter is false.
+        """
+        client = self._client(GetParameters, 'get_parameters')
+        if not client.wait_for_service(timeout_sec=SERVICE_TIMEOUT_SEC):
+            raise AssertionError('service get_parameters never appeared')
+        request = GetParameters.Request()
+        request.names = [QOS_MATCH_PARAM]
+        values = self._call(GetParameters, 'get_parameters', request).values
+        return not (values and values[0].type == ParameterType.PARAMETER_BOOL
+                    and not values[0].bool_value)
 
 
 class Ticker:
@@ -561,6 +598,51 @@ class RetentionCase(unittest.TestCase):
     def assert_recording_gone(self, code, path):
         self.assertFalse(os.path.exists(path), f'{path} is still on disk')
         self.assertNotIn(path, self.row_paths(code), f'{code} still has a row for {path}')
+
+    def own_faults(self):
+        return [fault for fault in self.client.list_faults(ALL_STATUSES, include_muted=True)
+                if fault.fault_code == OWN_CODE]
+
+    def assert_rules_valid(self, fm):
+        """
+        Fail unless the fault manager took the retention rules: a policy line, no own fault.
+
+        The node logs the policy line before it logs that it started, so it has been read here.
+        """
+        self.assertEqual(fm.count_lines(r'Rosbag retention rules: '), 1, fm.output()[-3000:])
+        self.assertNotIn('Invalid rosbag retention configuration', fm.output())
+        self.assertEqual(self.own_faults(), [])
+
+    def record_cycle(self, fm, code, count, severity=SEVERITY_ERROR, mib=0.25):
+        """
+        Record `code` `count` times and return the paths, oldest first.
+
+        A new recording needs a new confirmation, so the fault is cleared before each one after the
+        first. Each recording is stored before the next one starts.
+        """
+        paths = []
+        for index in range(count):
+            if index:
+                self.assertTrue(self.client.clear(code).success)
+            paths.append(self.record(fm, code, mib, severities={code: severity}))
+        return paths
+
+    def assert_kept(self, code, kept, recorded):
+        """Check that of the `recorded` paths of `code` only `kept` have a row and a directory."""
+        self.assertEqual(sorted(self.row_paths(code)), sorted(kept), self.stored_rows())
+        for path in recorded:
+            self.assertEqual(os.path.isdir(path), path in kept, path)
+
+    def check_keep_first_plus_newest(self):
+        """max_bags 4 with keep_first: of seven recordings the first and the three newest stay."""
+        with self.fm_run(**{'snapshots.rosbag.max_bags_per_fault': 1,
+                            'snapshots.rosbag.auto_cleanup': False,
+                            **rules({'fault_codes.KEEP_FIRST.max_bags': 4,
+                                     'fault_codes.KEEP_FIRST.keep_first': True})}) as fm:
+            self.assert_rules_valid(fm)
+            paths = self.record_cycle(fm, 'KEEP_FIRST', 7)
+            self.assert_kept('KEEP_FIRST', [paths[0]] + paths[4:], paths)
+            self.assertTrue(self.client.get_rosbag('KEEP_FIRST').success)
 
     def check_quota_evicts_oldest_first(self):
         """Five recordings fit a quota for three: the two oldest go, by time and not by name."""
